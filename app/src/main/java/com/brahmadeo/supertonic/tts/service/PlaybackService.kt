@@ -295,6 +295,56 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
 
     private var pauseTimeoutJob: Job? = null
 
+    /** Model version implied by a style path (same rule as synthesizeAndPlay). */
+    private fun modelVersionFor(stylePath: String, lang: String): String = when {
+        stylePath.contains("/v3/") || stylePath.contains("${File.separator}v3${File.separator}") -> "v3"
+        stylePath.contains("/v2/") || stylePath.contains("${File.separator}v2${File.separator}") -> "v2"
+        stylePath.contains("/v1/") || stylePath.contains("${File.separator}v1${File.separator}") -> "v1"
+        else -> {
+            val prefs = getSharedPreferences("SupertonicPrefs", MODE_PRIVATE)
+            val preferredEngine = prefs.getString("preferred_model_engine", "default") ?: "default"
+            com.brahmadeo.supertonic.tts.utils.AssetManager.resolveModelVersion(preferredEngine, lang)
+        }
+    }
+
+    /** Audio queued but not yet heard, in real-time seconds (for the thermal governor). */
+    private fun bufferedSeconds(rate: Int): Float {
+        val head = try { audioTrack?.playbackHeadPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
+        val frames = (perfProducedFrames.get() - head).coerceAtLeast(0L)
+        return frames.toFloat() / rate.coerceAtLeast(1) / playbackSpeed.coerceAtLeast(0.1f)
+    }
+
+    /**
+     * While the current item plays out, synthesize the first piece of the next queue
+     * item into PcmCache so the queue transition starts without waiting for inference.
+     */
+    private fun prefetchNextQueueItem(currentStylePath: String, currentLang: String) {
+        val next = QueueManager.peek() ?: return
+        if (modelVersionFor(next.stylePath, next.lang) != modelVersionFor(currentStylePath, currentLang)) return
+        val nextSentences = textNormalizer.splitIntoSentences(next.text, next.lang)
+        if (nextSentences.isEmpty()) return
+        val idx = if (next.startIndex in nextSentences.indices) next.startIndex else 0
+        val prefs = getSharedPreferences("SupertonicPrefs", MODE_PRIVATE)
+        val isAdvancedEnabled = prefs.getBoolean("is_advanced_normalization", false)
+        val sibilanceMode = prefs.getInt("sibilance_reduction_mode", 1)
+        val normalized = textNormalizer.normalize(nextSentences[idx], next.lang, isAdvancedEnabled)
+        val first = if (isProgressiveLang(next.lang)) {
+            SupertonicTTS.chunkTextMax(normalized, next.lang, PROGRESSIVE_MAX_LEN).first()
+        } else normalized
+        val key = com.brahmadeo.supertonic.tts.utils.PcmCache.key(
+            SupertonicTTS.currentModelKey(), first, next.lang, next.stylePath, next.steps, sibilanceMode, VOLUME_BOOST_FACTOR
+        )
+        if (com.brahmadeo.supertonic.tts.utils.PcmCache.get(key) != null) return
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val data = SupertonicTTS.generateAudio(
+            first, next.lang, next.stylePath, 1.0f, 0.0f, next.steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+        )
+        if (data != null && data.isNotEmpty()) {
+            com.brahmadeo.supertonic.tts.utils.PcmCache.put(key, data)
+            Log.i(SupertonicTTS.PERF_TAG, "prefetch queue_next chars=${first.length} synth_ms=${android.os.SystemClock.elapsedRealtime() - t0}")
+        }
+    }
+
     private fun isProgressiveLang(lang: String): Boolean {
         val l = lang.lowercase()
         return !(l.startsWith("ko") || l.startsWith("ja") || l.startsWith("zh"))
@@ -432,16 +482,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
             }
 
             synthesisJob = launch(Dispatchers.IO) {
-                val modelVersion = when {
-                    stylePath.contains("/v3/") || stylePath.contains("${File.separator}v3${File.separator}") -> "v3"
-                    stylePath.contains("/v2/") || stylePath.contains("${File.separator}v2${File.separator}") -> "v2"
-                    stylePath.contains("/v1/") || stylePath.contains("${File.separator}v1${File.separator}") -> "v1"
-                    else -> {
-                        val prefs = getSharedPreferences("SupertonicPrefs", MODE_PRIVATE)
-                        val preferredEngine = prefs.getString("preferred_model_engine", "default") ?: "default"
-                        com.brahmadeo.supertonic.tts.utils.AssetManager.resolveModelVersion(preferredEngine, lang)
-                    }
-                }
+                val modelVersion = modelVersionFor(stylePath, lang)
                 val modelPath = File(filesDir, "$modelVersion/onnx").absolutePath
                 val libPath = applicationInfo.nativeLibraryDir + "/libonnxruntime.so"
                 if (!SupertonicTTS.isInitialized(modelPath)) {
@@ -509,7 +550,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                         if (pieces.size <= 1) {
                             val synthStart = android.os.SystemClock.elapsedRealtime()
                             val audioData = SupertonicTTS.generateAudio(
-                                normalizedText, sentenceLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+                                normalizedText, sentenceLang, stylePath, 1.0f, bufferedSeconds(rate), steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
                             )
                             perfLogItem(index, 0, synthStart, audioData, steps, normalizedText.length)
 
@@ -525,13 +566,28 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                                     delay(100.milliseconds)
                                 }
                                 if (SupertonicTTS.isCancelled() || !isActive || !isSynthesizing) { complete = false; break }
-                                val synthStart = android.os.SystemClock.elapsedRealtime()
-                                val pieceData = SupertonicTTS.generateAudio(
-                                    piece, sentenceLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+                                val pieceKey = com.brahmadeo.supertonic.tts.utils.PcmCache.key(
+                                    SupertonicTTS.currentModelKey(), piece, sentenceLang, stylePath,
+                                    steps, sibilanceMode, VOLUME_BOOST_FACTOR
                                 )
-                                perfLogItem(index, pieceIndex + 1, synthStart, pieceData, steps, piece.length)
+                                val prefetched = com.brahmadeo.supertonic.tts.utils.PcmCache.get(pieceKey)
+                                val pieceData = if (prefetched != null) {
+                                    Log.i(SupertonicTTS.PERF_TAG, "item idx=$index piece=${pieceIndex + 1} cache_hit (prefetched)")
+                                    perfProducedFrames.addAndGet((prefetched.size / 2).toLong())
+                                    prefetched
+                                } else {
+                                    val synthStart = android.os.SystemClock.elapsedRealtime()
+                                    val d = SupertonicTTS.generateAudio(
+                                        piece, sentenceLang, stylePath, 1.0f, bufferedSeconds(rate), steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+                                    )
+                                    perfLogItem(index, pieceIndex + 1, synthStart, d, steps, piece.length)
+                                    d
+                                }
                                 if (pieceData == null || pieceData.isEmpty()) { complete = false; continue }
-                                val out = if (whole.size() > 0) pieceSilence + pieceData else pieceData
+                                val out = if (whole.size() > 0) {
+                                    perfProducedFrames.addAndGet((pieceSilence.size / 2).toLong())
+                                    pieceSilence + pieceData
+                                } else pieceData
                                 whole.write(out)
                                 emit(PlaybackItem(index, out))
                             }
@@ -546,6 +602,14 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                         preBufferComplete.complete(Unit)
                     }
                     channel.close()
+
+                    if (!SupertonicTTS.isCancelled() && isActive && isSynthesizing) {
+                        try {
+                            prefetchNextQueueItem(stylePath, lang)
+                        } catch (e: Exception) {
+                            Log.w(TAG, "Queue prefetch failed", e)
+                        }
+                    }
                 }
 
                 // Wait until the first piece is ready
