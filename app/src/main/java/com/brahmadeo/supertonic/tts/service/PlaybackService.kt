@@ -225,6 +225,54 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
     }
 
     @Volatile private var currentSentenceIndex: Int = -1
+    // --- Perf instrumentation (logcat tag SupertonicPerf) ---
+    private var perfJob: Job? = null
+    private val perfProducedFrames = java.util.concurrent.atomic.AtomicLong(0)
+
+    /**
+     * Marks a user action (start/jump/resume) and polls the AudioTrack until its
+     * playback head moves, then logs TTFA = time until audio is actually audible.
+     */
+    private fun perfMarkStart(kind: String) {
+        val t0 = android.os.SystemClock.elapsedRealtime()
+        val oldTrack = audioTrack
+        val isResume = kind.startsWith("resume")
+        val baseHead = if (isResume) (try { oldTrack?.playbackHeadPosition ?: 0 } catch (_: Exception) { 0 }) else 0
+        Log.i(SupertonicTTS.PERF_TAG, "tap kind=$kind t=$t0 speed=$playbackSpeed")
+        perfJob?.cancel()
+        perfJob = serviceScope.launch(Dispatchers.Default) {
+            val deadline = t0 + 60_000L
+            while (isActive && android.os.SystemClock.elapsedRealtime() < deadline) {
+                val t = audioTrack
+                val head = try { t?.playbackHeadPosition ?: 0 } catch (_: Exception) { 0 }
+                if (t != null && (isResume || t !== oldTrack) && head > baseHead) {
+                    Log.i(SupertonicTTS.PERF_TAG, "TTFA kind=$kind ms=${android.os.SystemClock.elapsedRealtime() - t0} speed=$playbackSpeed")
+                    return@launch
+                }
+                delay(5L)
+            }
+            if (isActive) Log.w(SupertonicTTS.PERF_TAG, "TTFA kind=$kind timeout")
+        }
+    }
+
+    private fun perfLogItem(index: Int, piece: Int, synthStartMs: Long, data: ByteArray?, steps: Int, chars: Int) {
+        val synthMs = android.os.SystemClock.elapsedRealtime() - synthStartMs
+        val rate = SupertonicTTS.getAudioSampleRate().coerceAtLeast(1)
+        val frames = (data?.size ?: 0) / 2
+        val producedBefore = perfProducedFrames.getAndAdd(frames.toLong())
+        val track = audioTrack
+        val head = try { track?.playbackHeadPosition?.toLong() ?: 0L } catch (_: Exception) { 0L }
+        val underruns = try { track?.underrunCount ?: 0 } catch (_: Exception) { 0 }
+        val audioMs = frames * 1000L / rate
+        val bufferS = (producedBefore - head).coerceAtLeast(0L).toFloat() / rate
+        val rtf = if (synthMs > 0) audioMs.toFloat() / synthMs else 0f
+        Log.i(
+            SupertonicTTS.PERF_TAG,
+            "item idx=$index piece=$piece chars=$chars steps=$steps synth_ms=$synthMs audio_ms=$audioMs " +
+                "rtf=${"%.2f".format(java.util.Locale.US, rtf)} buffer_s=${"%.2f".format(java.util.Locale.US, bufferS)} " +
+                "speed=$playbackSpeed underruns=$underruns"
+        )
+    }
     private var cachedBookPath: String? = null
 
     companion object {
@@ -322,6 +370,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
     private var loadChapterJob: Job? = null
 
     fun synthesizeAndPlay(text: String, lang: String, stylePath: String, speed: Float, steps: Int, startIndex: Int = 0) {
+        perfMarkStart("start idx=$startIndex")
         val clampedSpeed = com.brahmadeo.supertonic.tts.utils.PlaybackSpeedUtils.clampPlaybackSpeed(speed)
         playbackSpeed = clampedSpeed
         getSharedPreferences("SupertonicPrefs", MODE_PRIVATE).edit {
@@ -379,6 +428,8 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                 val channel = kotlinx.coroutines.channels.Channel<PlaybackItem>(10)
                 val preBufferComplete = CompletableDeferred<Unit>()
 
+                perfProducedFrames.set(0L)
+
                 // Producer
                 launch {
                     var producedCount = 0
@@ -398,9 +449,11 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                         val sibilanceMode = prefs.getInt("sibilance_reduction_mode", 1)
                         val normalizedText = textNormalizer.normalize(sentence, sentenceLang, isAdvancedEnabled)
 
+                        val synthStart = android.os.SystemClock.elapsedRealtime()
                         val audioData = SupertonicTTS.generateAudio(
                             normalizedText, sentenceLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
                         )
+                        perfLogItem(index, 0, synthStart, audioData, steps, normalizedText.length)
                         
                         if (audioData != null && audioData.isNotEmpty()) {
                             channel.send(PlaybackItem(index, audioData))
@@ -604,6 +657,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         resumeOnFocusGain = false
         if (!isPlaying) {
             if (requestAudioFocus()) {
+                perfMarkStart("resume")
                 isPlaying = true
                 try {
                     if (audioTrack?.state == AudioTrack.STATE_INITIALIZED) {

@@ -12,6 +12,9 @@ object SupertonicTTS {
      */
     const val MAX_NEURAL_SPEED = 1.4f
 
+    /** Logcat tag for timing logs (TTFA, per-item RTF, init). */
+    const val PERF_TAG = "SupertonicPerf"
+
     private var nativePtr: Long = 0
     private var currentModelPath: String? = null
 
@@ -65,8 +68,10 @@ object SupertonicTTS {
             }
         }
         
+        val initStart = android.os.SystemClock.elapsedRealtime()
         nativePtr = init(modelPath, libPath, ortThreads, xnnThreads)
         val success = nativePtr != 0L
+        Log.i(PERF_TAG, "init_end ms=${android.os.SystemClock.elapsedRealtime() - initStart} ok=$success t=${android.os.SystemClock.elapsedRealtime()}")
         if (success) {
             currentModelPath = modelPath
             Log.i("SupertonicTTS", "Engine initialized successfully (ORT: $ortThreads, XNN: $xnnThreads) with model: $modelPath")
