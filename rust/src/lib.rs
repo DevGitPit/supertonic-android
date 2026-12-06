@@ -1,6 +1,8 @@
 use jni::JNIEnv;
 use jni::objects::{JClass, JString, JObject, JValue};
-use jni::sys::{jlong, jint, jfloat, jbyteArray};
+use jni::sys::{jlong, jint, jfloat, jbyteArray, jboolean};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use android_logger::Config;
 use log::LevelFilter;
 use std::time::Instant;
@@ -19,6 +21,12 @@ struct SupertonicEngine {
     tts: TextToSpeech,
     thermal: UnifiedThermalManager,
     last_rtf: f32,
+    /// Owns the shared cancel flag (also held by `tts.cancel`); keeps `cancel_ptr` valid.
+    #[allow(dead_code)]
+    cancel: Arc<AtomicBool>,
+    /// Raw pointer into the Arc's heap allocation (outside the engine struct), written once in
+    /// `init`. Lets `nativeSetCancelled` reach the flag without referencing the engine.
+    cancel_ptr: *const AtomicBool,
 }
 
 // VULN-003 fix: Path sanitization helper
@@ -90,10 +98,13 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_init(
 
     let thermal = UnifiedThermalManager::new();
 
+    let cancel = tts.cancel.clone();
     let engine = SupertonicEngine {
         tts,
         thermal,
         last_rtf: 1.0,
+        cancel_ptr: Arc::as_ptr(&cancel),
+        cancel,
     };
 
     Box::into_raw(Box::new(engine)) as jlong
@@ -362,3 +373,51 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_getModelV
     }
 }
 
+
+#[no_mangle]
+pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_nativeSetCancelled(
+    _env: JNIEnv,
+    _obj: JObject,
+    ptr: jlong,
+    v: jboolean,
+) {
+    if ptr == 0 {
+        return;
+    }
+    // SAFETY: called from another thread while `synthesize` holds `&mut SupertonicEngine`,
+    // so no reference to the whole engine is created; only the `cancel` field is read via
+    // the raw pointer, and AtomicBool is safe to share. Kotlin guarantees ptr is live.
+    // Raw read of the immutable `cancel_ptr` field (no reference to the engine is formed), then
+    // a store into the AtomicBool, which lives in the Arc allocation, not inside the engine.
+    let cancel_ptr: *const AtomicBool =
+        unsafe { std::ptr::addr_of!((*(ptr as *const SupertonicEngine)).cancel_ptr).read() };
+    if !cancel_ptr.is_null() {
+        unsafe { (*cancel_ptr).store(v != 0, Ordering::SeqCst) };
+    }
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_nativeChunkTextMax(
+    mut env: JNIEnv,
+    _class: JClass,
+    text: JString,
+    lang: JString,
+    max_len: jint,
+) -> jni::sys::jstring {
+    let text: String = match env.get_string(&text) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+    let lang: String = match env.get_string(&lang) {
+        Ok(s) => s.into(),
+        Err(_) => return std::ptr::null_mut(),
+    };
+
+    let chunks = helper::chunk_text_sentences(&text, &lang, max_len.max(20) as usize);
+    let joined = chunks.join("\u{001E}");
+
+    match env.new_string(&joined) {
+        Ok(jstr) => jstr.into_raw(),
+        Err(_) => std::ptr::null_mut(),
+    }
+}
