@@ -436,9 +436,11 @@ class PlaybackActivity : ComponentActivity() {
     private fun handlePlayPause() {
         try {
             if (isPlayingState.value) {
-                playbackService?.stop() // Or pause if implemented
+                // Real pause: keeps the AudioTrack, the buffered audio and the producer state.
+                playbackService?.pause()
             } else if (isServiceActiveState.value) {
-                playFromIndex(currentIndexState.intValue)
+                // Paused session still alive in the service: resume without re-synthesizing.
+                playbackService?.play()
             } else {
                 if (currentIndexState.intValue >= 0) {
                     playFromIndex(currentIndexState.intValue)

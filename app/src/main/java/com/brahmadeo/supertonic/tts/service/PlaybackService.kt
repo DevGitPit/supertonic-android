@@ -225,6 +225,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
     }
 
     @Volatile private var currentSentenceIndex: Int = -1
+
     // --- Perf instrumentation (logcat tag SupertonicPerf) ---
     private var perfJob: Job? = null
     private val perfProducedFrames = java.util.concurrent.atomic.AtomicLong(0)
@@ -281,6 +282,22 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         const val TAG = "PlaybackService"
         const val VOLUME_BOOST_FACTOR = 2.5f
         const val AUDIO_WRITE_CHUNK_SIZE = 8192
+        /** Max piece length (bytes) when splitting the first item into whole sentences. */
+        const val PROGRESSIVE_MAX_LEN = 100
+        /** Silence between progressive pieces, matching the native call() (0.1 s). */
+        const val PIECE_SILENCE_SEC = 0.1f
+        /** A pause longer than this falls back to a full stop (releases track, focus, wakelock). */
+        const val MAX_PAUSE_MS = 10 * 60 * 1000L
+        const val ACTION_NOTIF_PAUSE = "com.brahmadeo.supertonic.tts.action.PAUSE"
+        const val ACTION_NOTIF_PLAY = "com.brahmadeo.supertonic.tts.action.PLAY"
+        const val ACTION_NOTIF_STOP = "com.brahmadeo.supertonic.tts.action.STOP"
+    }
+
+    private var pauseTimeoutJob: Job? = null
+
+    private fun isProgressiveLang(lang: String): Boolean {
+        val l = lang.lowercase()
+        return !(l.startsWith("ko") || l.startsWith("ja") || l.startsWith("zh"))
     }
 
     override fun onBind(intent: Intent): IBinder {
@@ -329,6 +346,12 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP_PLAYBACK") {
             stopPlayback()
+        } else if (intent?.action == ACTION_NOTIF_PAUSE) {
+            pause()
+        } else if (intent?.action == ACTION_NOTIF_PLAY) {
+            play()
+        } else if (intent?.action == ACTION_NOTIF_STOP) {
+            stopServicePlayback()
         } else if (intent?.action == "RESET_ENGINE") {
             // Stop playback properly first, which cancels native synthesis
             stopServicePlayback()
@@ -339,6 +362,8 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                 val savedLang = prefs.getString("selected_lang", "en") ?: "en"
                 val preferredEngine = prefs.getString("preferred_model_engine", "default") ?: "default"
                 val modelVersion = com.brahmadeo.supertonic.tts.utils.AssetManager.resolveModelVersion(preferredEngine, savedLang)
+                // Engine/model may have changed: drop cached audio (after the stop above was issued).
+                com.brahmadeo.supertonic.tts.utils.PcmCache.clear()
                 if (com.brahmadeo.supertonic.tts.utils.AssetManager.isVersionReady(this@PlaybackService, modelVersion)) {
                     val modelPath = File(filesDir, "$modelVersion/onnx").absolutePath
                     val libPath = applicationInfo.nativeLibraryDir + "/libonnxruntime.so"
@@ -394,7 +419,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
             
             updatePlaybackState(PlaybackStateCompat.STATE_BUFFERING)
             startForegroundService(getString(R.string.notif_synthesizing), false)
-            notifyListenerState(false)
+            notifyListenerState(isPlaying)
             
             // Immediate progress update to clear stale UI state
             currentSentenceIndex = validStartIndex
@@ -427,12 +452,25 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                 // Channel size 10 to allow producer to stay ahead
                 val channel = kotlinx.coroutines.channels.Channel<PlaybackItem>(10)
                 val preBufferComplete = CompletableDeferred<Unit>()
+                // Start playback at the first ready piece. LowEnd SoCs (R may be < 1) keep one
+                // extra piece buffered to avoid a gap between progressive pieces.
+                val preBufferTarget = if (SupertonicTTS.getSoC() == 0) 2 else 1
+                val rate = SupertonicTTS.getAudioSampleRate()
+                val pieceSilence = ByteArray(((rate * PIECE_SILENCE_SEC).toInt()) * 2)
 
                 perfProducedFrames.set(0L)
 
                 // Producer
                 launch {
                     var producedCount = 0
+                    suspend fun emit(item: PlaybackItem) {
+                        channel.send(item)
+                        producedCount++
+                        if (producedCount >= preBufferTarget && !preBufferComplete.isCompleted) {
+                            preBufferComplete.complete(Unit)
+                        }
+                    }
+
                     for (index in validStartIndex until totalSentences) {
                         if (SupertonicTTS.isCancelled() || !isActive) break
                         
@@ -449,37 +487,76 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                         val sibilanceMode = prefs.getInt("sibilance_reduction_mode", 1)
                         val normalizedText = textNormalizer.normalize(sentence, sentenceLang, isAdvancedEnabled)
 
-                        val synthStart = android.os.SystemClock.elapsedRealtime()
-                        val audioData = SupertonicTTS.generateAudio(
-                            normalizedText, sentenceLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+                        val cacheKey = com.brahmadeo.supertonic.tts.utils.PcmCache.key(
+                            SupertonicTTS.currentModelKey(), normalizedText, sentenceLang, stylePath,
+                            steps, sibilanceMode, VOLUME_BOOST_FACTOR
                         )
-                        perfLogItem(index, 0, synthStart, audioData, steps, normalizedText.length)
-                        
-                        if (audioData != null && audioData.isNotEmpty()) {
-                            channel.send(PlaybackItem(index, audioData))
-                            producedCount++
-                            
-                            // Signal pre-buffer complete when 3 chunks are ready (2 in buffer)
-                            if (producedCount >= 3 && !preBufferComplete.isCompleted) {
-                                preBufferComplete.complete(Unit)
-                                Log.d(TAG, "Pre-buffer complete: 3 chunks ready")
+                        val cached = com.brahmadeo.supertonic.tts.utils.PcmCache.get(cacheKey)
+                        if (cached != null) {
+                            Log.i(SupertonicTTS.PERF_TAG, "item idx=$index cache_hit audio_ms=${cached.size / 2 * 1000L / rate.coerceAtLeast(1)}")
+                            perfProducedFrames.addAndGet((cached.size / 2).toLong())
+                            emit(PlaybackItem(index, cached))
+                            continue
+                        }
+
+                        // Progressive first item: whole-sentence pieces (Rust splitter), same index.
+                        val pieces = if (index == validStartIndex && isProgressiveLang(sentenceLang)) {
+                            SupertonicTTS.chunkTextMax(normalizedText, sentenceLang, PROGRESSIVE_MAX_LEN)
+                        } else {
+                            listOf(normalizedText)
+                        }
+
+                        if (pieces.size <= 1) {
+                            val synthStart = android.os.SystemClock.elapsedRealtime()
+                            val audioData = SupertonicTTS.generateAudio(
+                                normalizedText, sentenceLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+                            )
+                            perfLogItem(index, 0, synthStart, audioData, steps, normalizedText.length)
+
+                            if (audioData != null && audioData.isNotEmpty()) {
+                                com.brahmadeo.supertonic.tts.utils.PcmCache.put(cacheKey, audioData)
+                                emit(PlaybackItem(index, audioData))
+                            }
+                        } else {
+                            val whole = ByteArrayOutputStream()
+                            var complete = true
+                            for ((pieceIndex, piece) in pieces.withIndex()) {
+                                while (!isPlaying && isSynthesizing && isActive) {
+                                    delay(100.milliseconds)
+                                }
+                                if (SupertonicTTS.isCancelled() || !isActive || !isSynthesizing) { complete = false; break }
+                                val synthStart = android.os.SystemClock.elapsedRealtime()
+                                val pieceData = SupertonicTTS.generateAudio(
+                                    piece, sentenceLang, stylePath, 1.0f, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
+                                )
+                                perfLogItem(index, pieceIndex + 1, synthStart, pieceData, steps, piece.length)
+                                if (pieceData == null || pieceData.isEmpty()) { complete = false; continue }
+                                val out = if (whole.size() > 0) pieceSilence + pieceData else pieceData
+                                whole.write(out)
+                                emit(PlaybackItem(index, out))
+                            }
+                            if (complete && whole.size() > 0) {
+                                com.brahmadeo.supertonic.tts.utils.PcmCache.put(cacheKey, whole.toByteArray())
                             }
                         }
                     }
                     
-                    // If we finish generating before reaching 3, complete anyway
+                    // If we finish generating before reaching the target, complete anyway
                     if (!preBufferComplete.isCompleted) {
                         preBufferComplete.complete(Unit)
                     }
                     channel.close()
                 }
 
-                // Wait for pre-buffer (3 chunks ready)
+                // Wait until the first piece is ready
                 preBufferComplete.await()
                 
                 withContext(Dispatchers.Main) {
-                    updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
-                    notifyListenerState(true)
+                    // A pause may have arrived while buffering: report the real state.
+                    updatePlaybackState(if (isPlaying) PlaybackStateCompat.STATE_PLAYING else PlaybackStateCompat.STATE_PAUSED)
+                    notifyListenerState(isPlaying)
+                    // Swap the "Synthesizing / Cancel" notification for Pause/Play controls.
+                    updateNotification(getString(if (isPlaying) R.string.notif_playing else R.string.notif_paused))
                 }
 
                 // Consumer
@@ -641,12 +718,16 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         // To keep the progress indicator moving roughly with the audio, 
         // we wait until the head has moved significantly.
         // We leave about 100ms of "overlap" to ensure zero gap.
-        val samplesToWait = chunkSamples - (rate / 10) // Wait until 100ms before end
+        // Hand over to the next item before this one runs dry. The margin is in source frames, so
+        // scale it with the playback speed (at 2.5x, 100 ms of source is only 40 ms real time and
+        // the 50 ms poll overshot it, causing underruns between items/pieces).
+        val marginFrames = maxOf(rate / 10, (rate * 0.3f * playbackSpeed).toInt())
+        val samplesToWait = chunkSamples - marginFrames
         while (currentCoroutineContext().isActive && isSynthesizing && isPlaying) {
             val currentHead = try { safeTrack.playbackHeadPosition } catch (_: Exception) { startHead + samplesToWait }
             val headMove = currentHead - startHead
             if (headMove >= samplesToWait) break
-            delay(50.milliseconds)
+            delay(20.milliseconds)
         }
     }
 
@@ -655,9 +736,16 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
 
     fun play() {
         resumeOnFocusGain = false
+        pauseTimeoutJob?.cancel()
+        if (!isPlaying && !isSynthesizing && audioTrack == null) {
+            // Nothing to resume (session finished or stopped), e.g. a headset Play after the end.
+            notifyListenerState(false)
+            return
+        }
         if (!isPlaying) {
             if (requestAudioFocus()) {
                 perfMarkStart("resume")
+                if (isSynthesizing) wakeLock?.acquire(10 * 60 * 1000L)
                 isPlaying = true
                 try {
                     if (audioTrack?.state == AudioTrack.STATE_INITIALIZED) {
@@ -670,6 +758,8 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                 updatePlaybackState(PlaybackStateCompat.STATE_PLAYING)
                 startForegroundService(getString(R.string.notif_playing), true)
             }
+        } else {
+            notifyListenerState(true)
         }
     }
 
@@ -687,10 +777,22 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
             notifyListenerState(false)
             updatePlaybackState(PlaybackStateCompat.STATE_PAUSED)
             updateNotification(getString(R.string.notif_paused))
+            if (wakeLock?.isHeld == true) wakeLock?.release()
+            pauseTimeoutJob?.cancel()
+            pauseTimeoutJob = serviceScope.launch {
+                delay(MAX_PAUSE_MS)
+                if (!isPlaying) {
+                    Log.i(TAG, "Paused for too long, stopping playback")
+                    stopServicePlayback()
+                }
+            }
+        } else {
+            notifyListenerState(false)
         }
     }
 
     fun stopPlayback(removeNotification: Boolean = true) {
+        pauseTimeoutJob?.cancel()
         synchronized(this) {
             isPlaying = false
             try {
@@ -962,6 +1064,15 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         notificationManager.notify(NOTIFICATION_ID, buildNotification(status, true))
     }
 
+    /**
+     * Notification buttons target this service directly. The previous MediaButtonReceiver
+     * PendingIntents were null because no MEDIA_BUTTON receiver is declared, so the buttons did nothing.
+     */
+    private fun serviceActionIntent(action: String, requestCode: Int): PendingIntent {
+        val intent = Intent(this, PlaybackService::class.java).setAction(action)
+        return PendingIntent.getService(this, requestCode, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+    }
+
     private fun buildNotification(status: String, showControls: Boolean): android.app.Notification {
         val activityIntent = Intent(this, com.brahmadeo.supertonic.tts.PlaybackActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
@@ -984,14 +1095,14 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         if (showControls) {
             if (isPlaying) {
                 builder.addAction(android.R.drawable.ic_media_pause, getString(R.string.notif_paused),
-                    androidx.media.session.MediaButtonReceiver.buildMediaButtonPendingIntent(this, PlaybackStateCompat.ACTION_PAUSE))
+                    serviceActionIntent(ACTION_NOTIF_PAUSE, 1))
             } else {
                 builder.addAction(android.R.drawable.ic_media_play, getString(R.string.yes), // No play string in resources, reusing yes for now or just generic
-                    androidx.media.session.MediaButtonReceiver.buildMediaButtonPendingIntent(this, PlaybackStateCompat.ACTION_PLAY))
+                    serviceActionIntent(ACTION_NOTIF_PLAY, 2))
             }
         } else {
              builder.addAction(android.R.drawable.ic_menu_close_clear_cancel, getString(R.string.cancel),
-                androidx.media.session.MediaButtonReceiver.buildMediaButtonPendingIntent(this, PlaybackStateCompat.ACTION_STOP))
+                serviceActionIntent(ACTION_NOTIF_STOP, 3))
         }
         return builder.build()
     }
