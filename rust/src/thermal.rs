@@ -315,7 +315,9 @@ impl UnifiedThermalManager {
                 self.high_power_usage_time = Duration::ZERO;
             }
             
-            self.apply_affinity().ok();
+            // No sched_setaffinity here any more. update() runs on the JNI caller thread,
+            // which also executes ORT work and is shared with other dispatcher tasks; pinning it
+            // to a subset of cores slowed inference. The mode is kept for logging only.
         }
         
         new_mode
@@ -379,6 +381,7 @@ impl UnifiedThermalManager {
         }
     }
     
+    #[allow(dead_code)]
     fn apply_affinity(&self) -> anyhow::Result<()> {
         let cores = self.get_cores_for_mode();
         set_cpu_affinity(&cores)?;
@@ -393,6 +396,7 @@ impl UnifiedThermalManager {
         Ok(())
     }
     
+    #[allow(dead_code)]
     fn get_cores_for_mode(&self) -> Vec<usize> {
         match self.current_mode {
             ThermalMode::ColdStart => {
@@ -476,6 +480,7 @@ impl UnifiedThermalManager {
 }
 
 #[cfg(target_os = "android")]
+#[allow(dead_code)]
 fn set_cpu_affinity(cores: &[usize]) -> anyhow::Result<()> {
     use libc::{cpu_set_t, sched_setaffinity, CPU_SET, CPU_ZERO};
     
@@ -496,6 +501,7 @@ fn set_cpu_affinity(cores: &[usize]) -> anyhow::Result<()> {
 }
 
 #[cfg(not(target_os = "android"))]
+#[allow(dead_code)]
 fn set_cpu_affinity(_cores: &[usize]) -> anyhow::Result<()> {
     Ok(())
 }

@@ -13,7 +13,7 @@ mod lang;
 mod thermal;
 mod filter;
 
-use helper::{load_text_to_speech, load_voice_style, load_and_mix_voice_styles, TextToSpeech};
+use helper::{load_text_to_speech, load_voice_style, load_and_mix_voice_styles, TextToSpeech, Style};
 use thermal::{UnifiedThermalManager, SocClass};
 use filter::FilterPipeline;
 
@@ -27,6 +27,27 @@ struct SupertonicEngine {
     /// Raw pointer into the Arc's heap allocation (outside the engine struct), written once in
     /// `init`. Lets `nativeSetCancelled` reach the flag without referencing the engine.
     cancel_ptr: *const AtomicBool,
+    /// Parsed voice style for the last style_path, keyed by `style_cache_key`.
+    style_cache: Option<(String, Style)>,
+}
+
+// Cache key for a parsed style: the raw style string plus mtimes of any file parts
+// (so a custom style re-saved at the same path invalidates the cache).
+fn style_cache_key(style_path: &str) -> String {
+    let mut key = style_path.to_string();
+    for part in style_path.split(';') {
+        let p = sanitize_path(part);
+        if let Ok(meta) = std::fs::metadata(&p) {
+            let nanos = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            key.push_str(&format!("|{}:{}", nanos, meta.len()));
+        }
+    }
+    key
 }
 
 // VULN-003 fix: Path sanitization helper
@@ -105,6 +126,7 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_init(
         last_rtf: 1.0,
         cancel_ptr: Arc::as_ptr(&cancel),
         cancel,
+        style_cache: None,
     };
 
     Box::into_raw(Box::new(engine)) as jlong
@@ -147,7 +169,14 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_synthesiz
 
     engine.thermal.update(buffer_seconds, engine.last_rtf);
 
-    let style = if style_path.contains(';') {
+    let cache_key = style_cache_key(&style_path);
+    let cached = match engine.style_cache.take() {
+        Some((k, s)) if k == cache_key => Some(s),
+        _ => None,
+    };
+    let style = if let Some(s) = cached {
+        s
+    } else if style_path.contains(';') {
         let parts: Vec<&str> = style_path.split(';').collect();
         if parts.len() == 3 {
             let p1 = sanitize_path(parts[0]);
@@ -226,6 +255,8 @@ pub extern "system" fn Java_com_brahmadeo_supertonic_tts_SupertonicTTS_synthesiz
         }
         true
     });
+
+    engine.style_cache = Some((cache_key, style));
 
     match synthesis_result {
         Ok((wav_data, duration)) => {
