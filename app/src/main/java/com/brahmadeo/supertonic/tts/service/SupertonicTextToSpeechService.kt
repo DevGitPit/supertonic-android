@@ -38,6 +38,49 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
 
     companion object {
         const val VOLUME_BOOST_FACTOR = 2.5f
+
+        private val LANGUAGE_CODE_MAP = mapOf(
+            "en" to "en", "eng" to "en",
+            "ko" to "ko", "kor" to "ko",
+            "es" to "es", "spa" to "es",
+            "pt" to "pt", "por" to "pt",
+            "fr" to "fr", "fra" to "fr", "fre" to "fr",
+            "ja" to "ja", "jpn" to "ja",
+            "ar" to "ar", "ara" to "ar",
+            "bg" to "bg", "bul" to "bg",
+            "cs" to "cs", "ces" to "cs", "cze" to "cs",
+            "da" to "da", "dan" to "da",
+            "de" to "de", "deu" to "de", "ger" to "de",
+            "el" to "el", "ell" to "el", "gre" to "el",
+            "et" to "et", "est" to "et",
+            "fi" to "fi", "fin" to "fi",
+            "hi" to "hi", "hin" to "hi",
+            "hr" to "hr", "hrv" to "hr",
+            "hu" to "hu", "hun" to "hu",
+            "id" to "id", "ind" to "id",
+            "it" to "it", "ita" to "it",
+            "lt" to "lt", "lit" to "lt",
+            "lv" to "lv", "lav" to "lv",
+            "nl" to "nl", "nld" to "nl", "dut" to "nl",
+            "pl" to "pl", "pol" to "pl",
+            "ro" to "ro", "ron" to "ro", "rum" to "ro",
+            "ru" to "ru", "rus" to "ru",
+            "sk" to "sk", "slk" to "sk", "slo" to "sk",
+            "sl" to "sl", "slv" to "sl",
+            "sv" to "sv", "swe" to "sv",
+            "tr" to "tr", "tur" to "tr",
+            "uk" to "uk", "ukr" to "uk",
+            "vi" to "vi", "vie" to "vi"
+        )
+
+        /** Normalizes an ISO 639-1/639-2 language code or locale tag to a supported 2-letter code. */
+        internal fun normalizeLanguage(lang: String?): String {
+            val primarySubtag = lang?.trim()?.lowercase(Locale.ROOT)
+                ?.substringBefore('-')
+                ?.substringBefore('_')
+                ?: return "en"
+            return LANGUAGE_CODE_MAP[primarySubtag] ?: "en"
+        }
     }
 
     override fun onCreate() {
@@ -197,45 +240,6 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
 
     override fun onStop() {
         SupertonicTTS.setCancelled(true)
-    }
-
-    private fun normalizeLanguage(lang: String?): String {
-        if (lang == null) return "en"
-        val l = lang.lowercase(Locale.ROOT)
-        return when {
-            l.startsWith("en") || l.startsWith("eng") -> "en"
-            l.startsWith("ko") || l.startsWith("kor") -> "ko"
-            l.startsWith("es") || l.startsWith("spa") -> "es"
-            l.startsWith("pt") || l.startsWith("por") -> "pt"
-            l.startsWith("fr") || l.startsWith("fra") || l.startsWith("fre") -> "fr"
-            l.startsWith("ja") || l.startsWith("jpn") -> "ja"
-            l.startsWith("ar") || l.startsWith("ara") -> "ar"
-            l.startsWith("bg") || l.startsWith("bul") -> "bg"
-            l.startsWith("cs") || l.startsWith("ces") || l.startsWith("cze") -> "cs"
-            l.startsWith("da") || l.startsWith("dan") -> "da"
-            l.startsWith("de") || l.startsWith("deu") || l.startsWith("ger") -> "de"
-            l.startsWith("el") || l.startsWith("ell") || l.startsWith("gre") -> "el"
-            l.startsWith("et") || l.startsWith("est") -> "et"
-            l.startsWith("fi") || l.startsWith("fin") -> "fi"
-            l.startsWith("hi") || l.startsWith("hin") -> "hi"
-            l.startsWith("hr") || l.startsWith("hrv") -> "hr"
-            l.startsWith("hu") || l.startsWith("hun") -> "hu"
-            l.startsWith("id") || l.startsWith("ind") -> "id"
-            l.startsWith("it") || l.startsWith("ita") -> "it"
-            l.startsWith("lt") || l.startsWith("lit") -> "lt"
-            l.startsWith("lv") || l.startsWith("lav") -> "lv"
-            l.startsWith("nl") || l.startsWith("nld") || l.startsWith("dut") -> "nl"
-            l.startsWith("pl") || l.startsWith("pol") -> "pl"
-            l.startsWith("ro") || l.startsWith("ron") || l.startsWith("rum") -> "ro"
-            l.startsWith("ru") || l.startsWith("rus") -> "ru"
-            l.startsWith("sk") || l.startsWith("slk") || l.startsWith("slo") -> "sk"
-            l.startsWith("sl") || l.startsWith("slv") -> "sl"
-            l.startsWith("sv") || l.startsWith("swe") -> "sv"
-            l.startsWith("tr") || l.startsWith("tur") -> "tr"
-            l.startsWith("uk") || l.startsWith("ukr") -> "uk"
-            l.startsWith("vi") || l.startsWith("vie") -> "vi"
-            else -> "en"
-        }
     }
 
     private val textNormalizer = com.brahmadeo.supertonic.tts.utils.TextNormalizer()

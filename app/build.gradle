@@ -61,23 +61,18 @@ cargo {
     libname = "supertonic_tts"
     targets = getRustTargets()
     profile = "release"
-    pythonCommand = "python"
 
     // F-Droid & Environment Toolchain Path Resolution
     def home = System.getenv("HOME")
     def candidatePaths = ["${home}/.cargo/bin", "/home/vagrant/.cargo/bin", "/usr/local/cargo/bin", "/usr/bin"]
     def resolvedCargo = null
-    def resolvedRustc = null
 
     candidatePaths.each { loc ->
         def cargoFile = new File(loc, "cargo")
-        def rustcFile = new File(loc, "rustc")
         if (cargoFile.exists() && resolvedCargo == null) resolvedCargo = cargoFile.absolutePath
-        if (rustcFile.exists() && resolvedRustc == null) resolvedRustc = rustcFile.absolutePath
     }
 
     if (resolvedCargo) cargoCommand = resolvedCargo
-    if (resolvedRustc) rustcCommand = resolvedRustc
 }
 
 // --- NATIVE LIBRARY TASKS ---
@@ -130,8 +125,8 @@ android {
         applicationId = "com.brahmadeo.supertonic.tts"
         minSdk = 24
         targetSdk = 37
-        versionCode = 26
-        versionName = "3.3.7"
+        versionCode = 27
+        versionName = "3.3.8"
 
         if (!isSplitApksEnabled()) {
             ndk {
@@ -234,8 +229,8 @@ dependencies {
     implementation 'androidx.compose.material:material-icons-extended'
 
     // ONNX Runtime (double implementation/configuration)
-    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.31.0'
-    onnxRuntime 'com.microsoft.onnxruntime:onnxruntime-android:1.31.0'
+    implementation 'com.microsoft.onnxruntime:onnxruntime-android:1.32.0'
+    onnxRuntime 'com.microsoft.onnxruntime:onnxruntime-android:1.32.0'
 
     // Readium Toolkit
     implementation "org.readium.kotlin-toolkit:readium-shared:$readium_version"
