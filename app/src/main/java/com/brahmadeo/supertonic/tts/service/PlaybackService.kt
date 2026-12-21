@@ -256,6 +256,38 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         }
     }
 
+    // Recent synthesis cost, as a decayed average of ms per "weighted char" (chars + a fixed
+    // per-call overhead). Long pieces dominate, which keeps the estimate stable.
+    private val synthCostLock = Any()
+    private var synthMsSum = 0.0
+    private var synthWeightSum = 0.0
+    private val SYNTH_OVERHEAD_CHARS = 50.0
+
+    private fun recordSynthCost(synthMs: Long, chars: Int) {
+        if (synthMs <= 0 || chars <= 0) return
+        synchronized(synthCostLock) {
+            // Short pieces have a noisy, high per-char cost; use them only until a longer one is seen.
+            if (chars < 30 && synthWeightSum > 0) return
+            synthMsSum = synthMsSum * 0.8 + synthMs
+            synthWeightSum = synthWeightSum * 0.8 + (SYNTH_OVERHEAD_CHARS + chars)
+        }
+    }
+
+    /**
+     * How long to hold playback after the first progressive piece, so it does not run dry while
+     * the next piece is synthesized. Audio is synthesized at 1.0x and sped up by the AudioTrack,
+     * so the first piece plays for audioMs / playbackSpeed.
+     */
+    private fun startHoldFor(nextLen: Int, firstAudioMs: Long): Long {
+        val unit = synchronized(synthCostLock) {
+            if (synthWeightSum > 0) synthMsSum / synthWeightSum else return 0L
+        }
+        val speed = playbackSpeed.coerceAtLeast(0.5f)
+        val estNextMs = unit * (SYNTH_OVERHEAD_CHARS + nextLen) * 1.05
+        val playsMs = (firstAudioMs + PIECE_SILENCE_SEC * 1000) / speed
+        return (estNextMs - playsMs).toLong().coerceIn(0L, 3000L)
+    }
+
     private fun perfLogItem(index: Int, piece: Int, synthStartMs: Long, data: ByteArray?, steps: Int, chars: Int) {
         val synthMs = android.os.SystemClock.elapsedRealtime() - synthStartMs
         val rate = SupertonicTTS.getAudioSampleRate().coerceAtLeast(1)
@@ -267,6 +299,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         val audioMs = frames * 1000L / rate
         val bufferS = (producedBefore - head).coerceAtLeast(0L).toFloat() / rate
         val rtf = if (synthMs > 0) audioMs.toFloat() / synthMs else 0f
+        if (frames > 0) recordSynthCost(synthMs, chars)
         Log.i(
             SupertonicTTS.PERF_TAG,
             "item idx=$index piece=$piece chars=$chars steps=$steps synth_ms=$synthMs audio_ms=$audioMs " +
@@ -504,11 +537,22 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                 // Producer
                 launch {
                     var producedCount = 0
+                    // Extra wait before playback starts, so a short first piece does not run dry
+                    // while the next (longer) piece is still being synthesized. Any later emit
+                    // starts playback at once, so this never delays more than needed.
+                    var startHoldMs = 0L
                     suspend fun emit(item: PlaybackItem) {
                         channel.send(item)
                         producedCount++
                         if (producedCount >= preBufferTarget && !preBufferComplete.isCompleted) {
-                            preBufferComplete.complete(Unit)
+                            val hold = startHoldMs
+                            startHoldMs = 0L
+                            if (hold > 0L && producedCount == 1) {
+                                Log.i(SupertonicTTS.PERF_TAG, "start_hold ms=$hold")
+                                launch { delay(hold); preBufferComplete.complete(Unit) }
+                            } else {
+                                preBufferComplete.complete(Unit)
+                            }
                         }
                     }
 
@@ -581,6 +625,12 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                                         piece, sentenceLang, stylePath, 1.0f, bufferedSeconds(rate), steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
                                     )
                                     perfLogItem(index, pieceIndex + 1, synthStart, d, steps, piece.length)
+                                    if (pieceIndex == 0 && d != null && pieces.size > 1) {
+                                        startHoldMs = startHoldFor(
+                                            pieces[1].length,
+                                            (d.size / 2) * 1000L / rate.coerceAtLeast(1)
+                                        )
+                                    }
                                     d
                                 }
                                 if (pieceData == null || pieceData.isEmpty()) { complete = false; continue }
