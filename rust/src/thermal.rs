@@ -315,9 +315,9 @@ impl UnifiedThermalManager {
                 self.high_power_usage_time = Duration::ZERO;
             }
             
-            // No sched_setaffinity here any more. update() runs on the JNI caller thread,
-            // which also executes ORT work and is shared with other dispatcher tasks; pinning it
-            // to a subset of cores slowed inference. The mode is kept for logging only.
+            // No sched_setaffinity here: the mode is only logged. update() runs on the JNI caller
+            // thread, which also executes ORT work. Now that real buffer levels are passed in, a full
+            // buffer would pin that thread to little cores and could hold up the other ORT threads.
         }
         
         new_mode
