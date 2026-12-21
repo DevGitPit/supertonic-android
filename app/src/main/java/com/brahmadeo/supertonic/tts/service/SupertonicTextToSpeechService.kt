@@ -81,6 +81,9 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
                 ?: return "en"
             return LANGUAGE_CODE_MAP[primarySubtag] ?: "en"
         }
+
+        /** Max piece length (bytes) for the progressive first chunk (whole sentences only). */
+        const val PROGRESSIVE_MAX_LEN = 100
     }
 
     override fun onCreate() {
@@ -244,6 +247,11 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
 
     private val textNormalizer = com.brahmadeo.supertonic.tts.utils.TextNormalizer()
 
+    private fun isProgressiveLang(lang: String): Boolean {
+        val l = lang.lowercase()
+        return !(l.startsWith("ko") || l.startsWith("ja") || l.startsWith("zh"))
+    }
+
     override fun onSynthesizeText(request: SynthesisRequest?, callback: SynthesisCallback?) {
         if (request == null || callback == null) return
         SupertonicTTS.setCancelled(false)
@@ -308,25 +316,50 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
         
         try {
             val sentences = textNormalizer.splitIntoSentences(rawText, requestedLang)
+            val requestStart = android.os.SystemClock.elapsedRealtime()
+            var firstAudioLogged = false
+            fun deliver(data: ByteArray) {
+                if (!firstAudioLogged) {
+                    // Logged before audioAvailable(), which blocks while earlier audio plays out.
+                    firstAudioLogged = true
+                    Log.i(SupertonicTTS.PERF_TAG, "tts_service first_ready_ms=${android.os.SystemClock.elapsedRealtime() - requestStart} chars=${rawText.length}")
+                }
+                var offset = 0
+                while (offset < data.size) {
+                    val length = 4096.coerceAtMost(data.size - offset)
+                    callback.audioAvailable(data, offset, length)
+                    offset += length
+                }
+            }
             var success = true
-            for (sentence in sentences) {
+            for ((sentenceIndex, sentence) in sentences.withIndex()) {
                 if (SupertonicTTS.isCancelled()) { success = false; break }
 
                 val isAdvancedEnabled = prefs.getBoolean("is_advanced_normalization", false)
                 val sibilanceMode = prefs.getInt("sibilance_reduction_mode", 1)
                 val normalizedText = textNormalizer.normalize(sentence, requestedLang, isAdvancedEnabled)
 
-                val audioData = SupertonicTTS.generateAudio(normalizedText, requestedLang, stylePath, effectiveSpeed, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode)
-
-                if (audioData != null && audioData.isNotEmpty()) {
-                    var offset = 0
-                    while (offset < audioData.size) {
-                        val length = 4096.coerceAtMost(audioData.size - offset)
-                        callback.audioAvailable(audioData, offset, length)
-                        offset += length
+                // Progressive first chunk: whole-sentence pieces (Rust splitter), each handed to
+                // the framework as soon as it is ready, with the native 0.1 s gap in between.
+                val pieces = if (sentenceIndex == 0 && isProgressiveLang(requestedLang)) {
+                    SupertonicTTS.chunkTextMax(normalizedText, requestedLang, PROGRESSIVE_MAX_LEN)
+                } else {
+                    listOf(normalizedText)
+                }
+                for ((pieceIndex, piece) in pieces.withIndex()) {
+                    if (SupertonicTTS.isCancelled()) { success = false; break }
+                    val audioData = SupertonicTTS.generateAudio(piece, requestedLang, stylePath, effectiveSpeed, 0.0f, steps, VOLUME_BOOST_FACTOR, null, sibilanceMode)
+                    if (audioData != null && audioData.isNotEmpty()) {
+                        if (pieceIndex > 0) {
+                            deliver(ByteArray(((SupertonicTTS.getAudioSampleRate() * 0.1f).toInt()) * 2))
+                        }
+                        deliver(audioData)
                     }
                 }
+                if (!success) break
             }
+            // A stop during the last piece is not seen by the checks above.
+            if (SupertonicTTS.isCancelled()) success = false
             if (success) callback.done() else callback.error()
         } finally {
             // Isolation handled in SupertonicTTS

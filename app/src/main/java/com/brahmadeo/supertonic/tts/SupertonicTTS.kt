@@ -12,8 +12,15 @@ object SupertonicTTS {
      */
     const val MAX_NEURAL_SPEED = 1.4f
 
-    private var nativePtr: Long = 0
-    private var currentModelPath: String? = null
+    /** Logcat tag for timing logs (TTFA, per-item RTF, init). */
+    const val PERF_TAG = "SupertonicPerf"
+
+    @Volatile private var nativePtr: Long = 0
+    @Volatile private var currentModelPath: String? = null
+    /** Guards nativePtr against release() while setCancelled() runs on another thread. */
+    private val ptrLock = Any()
+    /** Cached so the playback consumer never blocks on the synthesis monitor. */
+    @Volatile private var cachedSampleRate: Int = 0
 
     private val HINDI_SPLIT_PATTERN = Pattern.compile("([.!?\\u0964\\u0965]['\\u2019\\u201D\\u0022)}\\]]?)\\s+")
     private val JAPANESE_SPLIT_PATTERN = Pattern.compile("([。！？][」』）｝\\]]?)\\s*")
@@ -40,6 +47,8 @@ object SupertonicTTS {
     private external fun close(ptr: Long)
     private external fun reset(ptr: Long)
     private external fun nativeChunkText(text: String, lang: String): String
+    private external fun nativeChunkTextMax(text: String, lang: String, maxLen: Int): String?
+    private external fun nativeSetCancelled(ptr: Long, v: Boolean)
 
     @Synchronized
     fun isInitialized(modelPath: String): Boolean {
@@ -65,8 +74,18 @@ object SupertonicTTS {
             }
         }
         
-        nativePtr = init(modelPath, libPath, ortThreads, xnnThreads)
+        val initStart = android.os.SystemClock.elapsedRealtime()
+        val newPtr = init(modelPath, libPath, ortThreads, xnnThreads)
+        synchronized(ptrLock) {
+            nativePtr = newPtr
+            if (newPtr != 0L) {
+                // Mirror the current Kotlin cancel state into the new engine.
+                try { nativeSetCancelled(newPtr, isCancelled) } catch (_: UnsatisfiedLinkError) {}
+            }
+        }
+        cachedSampleRate = if (newPtr != 0L) getSampleRate(newPtr) else 0
         val success = nativePtr != 0L
+        Log.i(PERF_TAG, "init_end ms=${android.os.SystemClock.elapsedRealtime() - initStart} ok=$success t=${android.os.SystemClock.elapsedRealtime()}")
         if (success) {
             currentModelPath = modelPath
             Log.i("SupertonicTTS", "Engine initialized successfully (ORT: $ortThreads, XNN: $xnnThreads) with model: $modelPath")
@@ -104,7 +123,16 @@ object SupertonicTTS {
     private var isCancelled = false
 
     fun setCancelled(cancelled: Boolean) {
-        isCancelled = cancelled
+        // Not @Synchronized on purpose: it must reach the engine while generateAudio holds the
+        // monitor, so the Rust flag can stop inference between denoise steps. Both flags change
+        // under ptrLock so concurrent stop/start calls cannot leave them different.
+        synchronized(ptrLock) {
+            isCancelled = cancelled
+            val ptr = nativePtr
+            if (ptr != 0L) {
+                try { nativeSetCancelled(ptr, cancelled) } catch (_: UnsatisfiedLinkError) {}
+            }
+        }
     }
 
     // Called from JNI
@@ -162,18 +190,28 @@ object SupertonicTTS {
         return getModelVersion(nativePtr)
     }
 
-    @Synchronized
     fun getAudioSampleRate(): Int {
-        if (nativePtr == 0L) return 44100
-        return getSampleRate(nativePtr)
+        val cached = cachedSampleRate
+        if (cached > 0) return cached
+        synchronized(this) {
+            if (nativePtr == 0L) return 44100
+            return getSampleRate(nativePtr)
+        }
     }
+
+    /** Model identity for cache keys (the model directory includes the version). */
+    fun currentModelKey(): String? = currentModelPath
 
     @Synchronized
     fun release() {
         val ptrToRelease = nativePtr
         if (ptrToRelease != 0L) {
             Log.i("SupertonicTTS", "Releasing engine: $ptrToRelease")
-            nativePtr = 0L // Immediately nullify to prevent use-after-free
+            cachedSampleRate = 0
+            synchronized(ptrLock) {
+                nativePtr = 0L // Immediately nullify to prevent use-after-free
+            }
+            // Outside ptrLock so a concurrent setCancelled() (main thread) never waits for teardown.
             close(ptrToRelease)
         }
     }
@@ -196,6 +234,23 @@ object SupertonicTTS {
         return joined.split("\u001E").filter { chunk ->
             chunk.any { it.isLetterOrDigit() }
         }
+    }
+
+    /**
+     * Splits one item into whole-sentence pieces of at most ~maxLen bytes with the Rust splitter
+     * (never inside a sentence). Used for the progressive first item. Falls back to the whole text.
+     */
+    fun chunkTextMax(text: String, lang: String, maxLen: Int): List<String> {
+        val joined: String? = try {
+            nativeChunkTextMax(text, lang, maxLen)
+        } catch (_: UnsatisfiedLinkError) {
+            null
+        } catch (_: Exception) {
+            null
+        }
+        if (joined == null) return listOf(text)
+        val pieces = joined.split("\u001E").filter { piece -> piece.any { it.isLetterOrDigit() } }
+        return pieces.ifEmpty { listOf(text) }
     }
 
     private fun fallbackChunkText(text: String, lang: String): String {

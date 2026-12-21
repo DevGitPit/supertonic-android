@@ -8,6 +8,8 @@ use serde_json;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use anyhow::{Result, Context, bail};
 use crate::lang::get_normalizer;
 
@@ -494,6 +496,83 @@ pub fn chunk_text(text: &str, lang: &str, max_len: Option<usize>) -> Vec<String>
     }
 }
 
+/// Like `chunk_text`, but never splits inside a sentence: whole sentences are grouped
+/// up to `max_len`; a single over-long sentence becomes its own unsplit piece.
+pub fn chunk_text_sentences(text: &str, lang: &str, max_len: usize) -> Vec<String> {
+    let text = text.trim();
+    if text.is_empty() {
+        return vec![String::new()];
+    }
+
+    static PARA_RE: std::sync::OnceLock<Regex> = std::sync::OnceLock::new();
+    let para_re = PARA_RE.get_or_init(|| Regex::new(r"\n\s*\n").unwrap());
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current_para = String::new();
+
+    for para in para_re.split(text) {
+        let p = para.trim();
+        if p.is_empty() {
+            continue;
+        }
+
+        if !current_para.is_empty() {
+            if current_para.len() + p.len() + 2 > max_len || p.len() >= 80 {
+                paragraphs.push(current_para.clone());
+                current_para.clear();
+            } else {
+                let ends_with_punc = current_para.ends_with('.') || current_para.ends_with('!') || current_para.ends_with('?') || current_para.ends_with('\u{0964}');
+                if !ends_with_punc {
+                    current_para.push_str(" .");
+                }
+                current_para.push(' ');
+                current_para.push_str(p);
+                continue;
+            }
+        }
+
+        if p.len() < 80 {
+            current_para.push_str(p);
+        } else {
+            paragraphs.push(p.to_string());
+        }
+    }
+    if !current_para.is_empty() {
+        paragraphs.push(current_para);
+    }
+
+    let mut chunks: Vec<String> = Vec::new();
+    for para in &paragraphs {
+        let para = para.trim();
+        if para.is_empty() {
+            continue;
+        }
+        let mut current = String::new();
+        for sentence in split_sentences(para, lang) {
+            let sentence = sentence.trim();
+            if sentence.is_empty() {
+                continue;
+            }
+            if !current.is_empty() && current.len() + 1 + sentence.len() > max_len {
+                chunks.push(std::mem::take(&mut current));
+            }
+            if !current.is_empty() {
+                current.push(' ');
+            }
+            current.push_str(sentence);
+        }
+        if !current.is_empty() {
+            chunks.push(current);
+        }
+    }
+
+    chunks.retain(|c| c.chars().any(|ch| ch.is_alphanumeric()));
+    if chunks.is_empty() {
+        vec![text.to_string()]
+    } else {
+        chunks
+    }
+}
+
 fn split_sentences(text: &str, lang: &str) -> Vec<String> {
     get_normalizer(lang).split_sentences(text)
 }
@@ -557,6 +636,7 @@ pub struct TextToSpeech {
     vocoder_ort: Session,
     pub sample_rate: i32,
     pub model_version: ModelVersion,
+    pub cancel: Arc<AtomicBool>,
 }
 
 impl TextToSpeech {
@@ -579,6 +659,7 @@ impl TextToSpeech {
             vocoder_ort,
             sample_rate,
             model_version,
+            cancel: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -652,6 +733,10 @@ impl TextToSpeech {
 
         // Denoising loop
         for step in 0..total_step {
+            if self.cancel.load(Ordering::Acquire) {
+                log::info!("Synthesis cancelled mid-inference (step {}/{})", step, total_step);
+                return Err(anyhow::anyhow!("Synthesis cancelled by user"));
+            }
             let current_step_array = Array::from_elem(bsz, step as f32);
 
             let xt_value = Value::from_array(xt.clone())?;
@@ -677,6 +762,11 @@ impl TextToSpeech {
                 (denoised_shape[0] as usize, denoised_shape[1] as usize, denoised_shape[2] as usize),
                 denoised_data.1.to_vec()
             )?;
+        }
+
+        if self.cancel.load(Ordering::Acquire) {
+            log::info!("Synthesis cancelled before vocoder");
+            return Err(anyhow::anyhow!("Synthesis cancelled by user"));
         }
 
         // Generate waveform
@@ -711,6 +801,9 @@ impl TextToSpeech {
         let mut dur_cat: f32 = 0.0;
 
         for (i, chunk) in chunks.iter().enumerate() {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(anyhow::anyhow!("Synthesis cancelled by user"));
+            }
             // Notify start of chunk (audio is None)
             if !callback(i, num_chunks, None) {
                 return Err(anyhow::anyhow!("Synthesis cancelled by user"));
@@ -927,6 +1020,19 @@ pub fn load_text_to_speech(onnx_dir: &str, use_gpu: bool, use_xnnpack: bool, ort
 mod tests {
     use super::*;
     use crate::lang::remove_unmatched_quotes;
+
+    #[test]
+    fn test_chunk_text_sentences_never_splits_sentence() {
+        let long = "This is a rather long sentence, with several commas, clauses, and extra words, \
+            meant to exceed the limit by a wide margin, so that it must stay whole.";
+        assert!(long.len() > 140);
+        let text = format!("{} Short one. Another short one.", long);
+        let chunks = chunk_text_sentences(&text, "en", 100);
+        // The long sentence must be one piece, whole, commas included.
+        assert!(chunks.len() >= 2, "{:?}", chunks);
+        assert_eq!(chunks[0], long);
+        assert!(chunks.iter().all(|c| c.len() <= 100 || c == long), "{:?}", chunks);
+    }
 
     #[test]
     fn test_preprocess_text_french_apostrophe() {
