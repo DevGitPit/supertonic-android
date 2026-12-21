@@ -261,16 +261,37 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
     private val synthCostLock = Any()
     private var synthMsSum = 0.0
     private var synthWeightSum = 0.0
-    private val SYNTH_OVERHEAD_CHARS = 50.0
+    private var synthCostModel: String? = null
+    // Measured on v3: ~0.4 s fixed cost per call at ~22 ms per char.
+    private val SYNTH_OVERHEAD_CHARS = 20.0
 
     private fun recordSynthCost(synthMs: Long, chars: Int) {
         if (synthMs <= 0 || chars <= 0) return
+        val model = SupertonicTTS.currentModelKey()
         synchronized(synthCostLock) {
+            if (model != synthCostModel) {
+                // v3 is about three times slower than v1, so never mix their costs.
+                synthCostModel = model
+                synthMsSum = 0.0
+                synthWeightSum = 0.0
+            }
             // Short pieces have a noisy, high per-char cost; use them only until a longer one is seen.
             if (chars < 30 && synthWeightSum > 0) return
             synthMsSum = synthMsSum * 0.8 + synthMs
             synthWeightSum = synthWeightSum * 0.8 + (SYNTH_OVERHEAD_CHARS + chars)
         }
+    }
+
+    /** Estimated synthesis time for a text of [chars] characters, or null without history for this model. */
+    private fun estimateSynthMs(chars: Int): Double? = synchronized(synthCostLock) {
+        if (synthWeightSum <= 0 || synthCostModel != SupertonicTTS.currentModelKey()) null
+        else synthMsSum / synthWeightSum * (SYNTH_OVERHEAD_CHARS + chars)
+    }
+
+    /** True if the queued audio would probably run out while a text of [chars] is synthesized in one go. */
+    private fun wouldRunDry(chars: Int, rate: Int): Boolean {
+        val estimate = estimateSynthMs(chars) ?: return true
+        return bufferedSeconds(rate) * 1000 < estimate * 1.3
     }
 
     /**
@@ -279,11 +300,8 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
      * so the first piece plays for audioMs / playbackSpeed.
      */
     private fun startHoldFor(nextLen: Int, firstAudioMs: Long): Long {
-        val unit = synchronized(synthCostLock) {
-            if (synthWeightSum > 0) synthMsSum / synthWeightSum else return 0L
-        }
         val speed = playbackSpeed.coerceAtLeast(0.5f)
-        val estNextMs = unit * (SYNTH_OVERHEAD_CHARS + nextLen) * 1.05
+        val estNextMs = (estimateSynthMs(nextLen) ?: return 0L) * 1.05
         val playsMs = (firstAudioMs + PIECE_SILENCE_SEC * 1000) / speed
         return (estNextMs - playsMs).toLong().coerceIn(0L, 3000L)
     }
@@ -403,7 +421,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
             setCallback(object : MediaSessionCompat.Callback() {
                 override fun onPlay() { this@PlaybackService.play() }
                 override fun onPause() { this@PlaybackService.pause() }
-                override fun onStop() { this@PlaybackService.stopPlayback() }
+                override fun onStop() { this@PlaybackService.stopServicePlayback() }
             })
             isActive = true
         }
@@ -428,7 +446,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         if (intent?.action == "STOP_PLAYBACK") {
-            stopPlayback()
+            stopServicePlayback() // also ends the synthesis job
         } else if (intent?.action == ACTION_NOTIF_PAUSE) {
             pause()
         } else if (intent?.action == ACTION_NOTIF_PLAY) {
@@ -535,12 +553,26 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                 perfProducedFrames.set(0L)
 
                 // Producer
-                launch {
+                val producer = launch {
                     var producedCount = 0
                     // Extra wait before playback starts, so a short first piece does not run dry
                     // while the next (longer) piece is still being synthesized. Any later emit
                     // starts playback at once, so this never delays more than needed.
                     var startHoldMs = 0L
+                    fun holdForNextItem(index: Int, audio: ByteArray) {
+                        if (producedCount > 0 || index + 1 >= totalSentences) return
+                        // A short first item (e.g. a title): the next one is split if needed, but
+                        // never inside a sentence, so its first piece can still be long.
+                        val nextLang = lang
+                        val next = sentences[index + 1]
+                        val nextPiece = if (isProgressiveLang(nextLang)) {
+                            SupertonicTTS.chunkTextMax(next, nextLang, PROGRESSIVE_MAX_LEN).first()
+                        } else next
+                        startHoldMs = startHoldFor(
+                            nextPiece.length,
+                            (audio.size / 2) * 1000L / rate.coerceAtLeast(1)
+                        )
+                    }
                     suspend fun emit(item: PlaybackItem) {
                         channel.send(item)
                         producedCount++
@@ -580,12 +612,15 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                         if (cached != null) {
                             Log.i(SupertonicTTS.PERF_TAG, "item idx=$index cache_hit audio_ms=${cached.size / 2 * 1000L / rate.coerceAtLeast(1)}")
                             perfProducedFrames.addAndGet((cached.size / 2).toLong())
+                            holdForNextItem(index, cached)
                             emit(PlaybackItem(index, cached))
                             continue
                         }
 
                         // Progressive first item: whole-sentence pieces (Rust splitter), same index.
-                        val pieces = if (index == validStartIndex && isProgressiveLang(sentenceLang)) {
+                        val pieces = if (isProgressiveLang(sentenceLang) &&
+                            (producedCount == 0 || wouldRunDry(normalizedText.length, rate))
+                        ) {
                             SupertonicTTS.chunkTextMax(normalizedText, sentenceLang, PROGRESSIVE_MAX_LEN)
                         } else {
                             listOf(normalizedText)
@@ -600,6 +635,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
 
                             if (audioData != null && audioData.isNotEmpty()) {
                                 com.brahmadeo.supertonic.tts.utils.PcmCache.put(cacheKey, audioData)
+                                holdForNextItem(index, audioData)
                                 emit(PlaybackItem(index, audioData))
                             }
                         } else {
@@ -625,15 +661,16 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                                         piece, sentenceLang, stylePath, 1.0f, bufferedSeconds(rate), steps, VOLUME_BOOST_FACTOR, null, sibilanceMode
                                     )
                                     perfLogItem(index, pieceIndex + 1, synthStart, d, steps, piece.length)
-                                    if (pieceIndex == 0 && d != null && pieces.size > 1) {
-                                        startHoldMs = startHoldFor(
-                                            pieces[1].length,
-                                            (d.size / 2) * 1000L / rate.coerceAtLeast(1)
-                                        )
-                                    }
                                     d
                                 }
                                 if (pieceData == null || pieceData.isEmpty()) { complete = false; continue }
+                                if (producedCount == 0 && pieceIndex + 1 < pieces.size) {
+                                    // Also for a prefetched piece; a cached next piece ends the hold at once.
+                                    startHoldMs = startHoldFor(
+                                        pieces[pieceIndex + 1].length,
+                                        (pieceData.size / 2) * 1000L / rate.coerceAtLeast(1)
+                                    )
+                                }
                                 val out = if (whole.size() > 0) {
                                     perfProducedFrames.addAndGet((pieceSilence.size / 2).toLong())
                                     pieceSilence + pieceData
@@ -684,7 +721,14 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                     
                     playAudioDataBlocking(item.data)
                 }
-                
+
+                if (!SupertonicTTS.isCancelled() && isSynthesizing) {
+                    // Let a running queue prefetch finish here, off the main thread: it holds the engine lock.
+                    producer.join()
+                    awaitTailPlayed()
+                    SupertonicTTS.reset() // Explicit JNI Handshake before the next item
+                }
+
                 withContext(Dispatchers.Main) {
                     if (isSynthesizing && isActive) {
                         val wasCancelled = SupertonicTTS.isCancelled()
@@ -700,7 +744,6 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                             // Check queue for next item
                             val nextItem = QueueManager.next()
                             if (nextItem != null) {
-                                SupertonicTTS.reset() // Explicit JNI Handshake
                                 synthesizeAndPlay(nextItem.text, nextItem.lang, nextItem.stylePath, nextItem.speed, nextItem.steps, nextItem.startIndex)
                             } else {
                                 checkAutoPlayNextOrStop()
@@ -709,6 +752,36 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
                     }
                 }
             }
+        }
+    }
+
+    /**
+     * Waits until the last item was really heard. playAudioDataBlocking() returns early so the next
+     * item can follow without a gap; at the end of a text that would cut off the last word, or
+     * finish the text although the user paused it.
+     */
+    private suspend fun awaitTailPlayed() {
+        var lastHead = -1L
+        var stalledPolls = 0
+        var maxStalledPolls = 100 // ~2 s for a slow output (Bluetooth) to start or resume
+        while (currentCoroutineContext().isActive && isSynthesizing) {
+            if (!isPlaying) {
+                lastHead = -1L
+                stalledPolls = 0
+                maxStalledPolls = 100
+                delay(100.milliseconds)
+                continue
+            }
+            val head = try { audioTrack?.playbackHeadPosition?.toLong() } catch (_: Exception) { null } ?: return
+            if (head >= perfProducedFrames.get()) return
+            if (head == lastHead) {
+                if (++stalledPolls >= maxStalledPolls) return // nothing left to hear
+            } else {
+                if (lastHead >= 0) maxStalledPolls = 25 // it is moving: ~0.5 s without progress is the end
+                stalledPolls = 0
+                lastHead = head
+            }
+            delay(20.milliseconds)
         }
     }
 
@@ -787,7 +860,6 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         // Use a small wait logic to keep progress UI somewhat in sync
         // but start writing the next chunk before this one is fully finished.
         val startHead = try { safeTrack.playbackHeadPosition } catch (_: Exception) { 0 }
-        val chunkSamples = data.size / 2
         
         // Write data in loop to handle pause/resume gracefully
         var offset = 0
@@ -820,6 +892,11 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
             if (written > 0) {
                 offset += written
             } else {
+                if (written == 0 && !isPlaying) {
+                    // pause() interrupts a blocking write: keep the rest of the item for the resume.
+                    delay(20.milliseconds)
+                    continue
+                }
                 if (written < 0) {
                     Log.e(TAG, "AudioTrack write error: $written")
                 } else {
@@ -836,8 +913,9 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         // scale it with the playback speed (at 2.5x, 100 ms of source is only 40 ms real time and
         // the 50 ms poll overshot it, causing underruns between items/pieces).
         val marginFrames = maxOf(rate / 10, (rate * 0.3f * playbackSpeed).toInt())
-        val samplesToWait = chunkSamples - marginFrames
-        while (currentCoroutineContext().isActive && isSynthesizing && isPlaying) {
+        val samplesToWait = offset / 2 - marginFrames // only what was really written
+        // The head does not move while paused, so a pause here waits for resume or stop.
+        while (currentCoroutineContext().isActive && isSynthesizing) {
             val currentHead = try { safeTrack.playbackHeadPosition } catch (_: Exception) { startHead + samplesToWait }
             val headMove = currentHead - startHead
             if (headMove >= samplesToWait) break
@@ -850,7 +928,6 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
 
     fun play() {
         resumeOnFocusGain = false
-        pauseTimeoutJob?.cancel()
         if (!isPlaying && !isSynthesizing && audioTrack == null) {
             // Nothing to resume (session finished or stopped), e.g. a headset Play after the end.
             notifyListenerState(false)
@@ -858,6 +935,7 @@ class PlaybackService : Service(), SupertonicTTS.ProgressListener, AudioManager.
         }
         if (!isPlaying) {
             if (requestAudioFocus()) {
+                pauseTimeoutJob?.cancel() // only once focus is granted, so a refused resume still times out
                 perfMarkStart("resume")
                 if (isSynthesizing) wakeLock?.acquire(10 * 60 * 1000L)
                 isPlaying = true
