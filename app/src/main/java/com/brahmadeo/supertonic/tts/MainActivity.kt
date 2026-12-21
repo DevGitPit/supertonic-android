@@ -729,7 +729,9 @@ class MainActivity : ComponentActivity() {
                             viewModel.currentSpeed.floatValue = it
                             getSharedPreferences("SupertonicPrefs", MODE_PRIVATE).edit {
                                 putFloat("speed", it)
+                                putFloat("last_speed", it) // the service starts from this one
                             }
+                            try { playbackService?.speed = it } catch (_: Exception) {}
                         },
                         steps = viewModel.currentSteps.intValue,
                         onStepsChange = {
