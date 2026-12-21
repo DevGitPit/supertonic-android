@@ -358,6 +358,8 @@ class SupertonicTextToSpeechService : TextToSpeechService() {
                 }
                 if (!success) break
             }
+            // A stop during the last piece is not seen by the checks above.
+            if (SupertonicTTS.isCancelled()) success = false
             if (success) callback.done() else callback.error()
         } finally {
             // Isolation handled in SupertonicTTS

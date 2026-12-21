@@ -123,10 +123,11 @@ object SupertonicTTS {
     private var isCancelled = false
 
     fun setCancelled(cancelled: Boolean) {
-        isCancelled = cancelled
         // Not @Synchronized on purpose: it must reach the engine while generateAudio holds the
-        // monitor, so the Rust flag can stop inference between denoise steps.
+        // monitor, so the Rust flag can stop inference between denoise steps. Both flags change
+        // under ptrLock so concurrent stop/start calls cannot leave them different.
         synchronized(ptrLock) {
+            isCancelled = cancelled
             val ptr = nativePtr
             if (ptr != 0L) {
                 try { nativeSetCancelled(ptr, cancelled) } catch (_: UnsatisfiedLinkError) {}
