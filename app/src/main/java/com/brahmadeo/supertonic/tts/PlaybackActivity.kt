@@ -181,7 +181,10 @@ class PlaybackActivity : ComponentActivity() {
                     }
                     restoreState()
                 } else {
-                    // New playback request (hasTextExtra is true and not a resume request)
+                    // New playback request (hasTextExtra is true and not a resume request).
+                    // setListener above reported the service's previous speed; the request wins.
+                    currentSpeed = intent.getFloatExtra(EXTRA_SPEED, 1.10f)
+                    currentSpeedState.floatValue = currentSpeed
                     startPlaybackFromIntent()
                 }
             } catch (e: RemoteException) {
